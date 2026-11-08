@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request
 from fc_clubs_api import FC27API
+from club_search import search_clubs, info, PLATFORMS
 
 app = Flask(__name__)
 
@@ -169,36 +170,31 @@ def search():
             "error": "INVALID_CLUB_NAME"
         }, 400)
 
+    platform = request.args.get("platform", "common-gen5")
+    if platform not in PLATFORMS:
+        return reply({"ok": False, "error": "PLATFORM_UNSUPPORTED"}, 400)
     try:
-        def load():
-            api = FC27API()
-            club_id = api.find_club_id(
-                club_name
-            )
+        result = cached_result("search-v2:" + platform + ":" + club_name.casefold(),
+                               lambda: search_clubs(club_name, platform), ttl=60)
+        # Legacy consumers retain their fields, but namesakes are never selected.
+        one = result["clubs"][0] if len(result["clubs"]) == 1 else None
+        return reply({**result, "found": bool(one), "clubId": one["id"] if one else None,
+                      "club": one["name"] if one else club_name})
+    except Exception as error:
+        return handle_error(error)
 
-            if club_id is None:
-                return {
-                    "ok": True,
-                    "found": False,
-                    "club": club_name,
-                    "clubId": None
-                }
 
-            return {
-                "ok": True,
-                "found": True,
-                "club": club_name,
-                "clubId": int(club_id),
-                "readOnly": True
-            }
-
-        result = cached_result(
-            "search:" + club_name.casefold(),
-            load
-        )
-
-        return reply(result)
-
+@app.get("/api/club/<club_id>/info")
+def club_info(club_id):
+    platform = request.args.get("platform", "common-gen5")
+    if platform not in PLATFORMS:
+        return reply({"ok": False, "error": "PLATFORM_UNSUPPORTED"}, 400)
+    if not re.fullmatch(r"[1-9][0-9]{0,14}", club_id):
+        return reply({"ok": False, "error": "INVALID_CLUB_ID"}, 400)
+    try:
+        return reply(cached_result("info:" + platform + ":" + club_id,
+                     lambda: {"ok": True, "clubs": [card] if (card := info(club_id, platform)) else [],
+                              "platform": platform, "readOnly": True}, ttl=20))
     except Exception as error:
         return handle_error(error)
 
@@ -344,12 +340,16 @@ def club_friendlies(club_id):
 def club_recent_matches(club_id):
     if not validate_club_id(club_id):
         return reply({"ok": False, "error": "INVALID_CLUB_ID"}, 400)
+    platform = request.args.get("platform", "common-gen5")
+    if platform not in PLATFORMS:
+        return reply({"ok": False, "error": "PLATFORM_UNSUPPORTED"}, 400)
     try:
         def load():
             kinds = ("friendlyMatch", "leagueMatch", "playoffMatch")
             rows, unavailable = [], []
             def read(kind):
-                data = FC27API().get_club_matches(int(club_id), match_type=kind, count=10, output="raw")
+                api = FC27API() if platform == "common-gen5" else FC27API(platform=platform)
+                data = api.get_club_matches(int(club_id), match_type=kind, count=10, output="raw")
                 if not isinstance(data, list):
                     raise ValueError("Invalid EA response")
                 return [{**m, "relMatchType": kind} for m in data if isinstance(m, dict)]
@@ -367,10 +367,10 @@ def club_recent_matches(club_id):
             for match in rows:
                 unique.setdefault(str(match.get("matchId")), match)
             data = safe_ea_data(list(unique.values()))
-            return {"ok": True, "clubId": int(club_id), "source": "EA FC27", "readOnly": True,
+            return {"ok": True, "clubId": int(club_id), "platform": platform, "source": "EA FC27", "readOnly": True,
                     "data": data, "matchesCount": len(data), "unavailableTypes": sorted(unavailable),
                     "fetchedAt": datetime.now(timezone.utc).isoformat()}
-        return reply(cached_result("recent:" + club_id, load, ttl=60, stale_ttl=900))
+        return reply(cached_result("recent:" + ("nx:" if platform == "nx" else "") + club_id, load, ttl=60, stale_ttl=900))
     except Exception as error:
         return handle_error(error)
 
