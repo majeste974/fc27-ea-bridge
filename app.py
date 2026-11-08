@@ -14,7 +14,7 @@ from club_search import search_clubs, info, PLATFORMS
 
 app = Flask(__name__)
 
-VERSION = "7.8.5"
+VERSION = "7.9.0"
 CACHE_SECONDS = 300
 MAX_RESPONSE_BYTES = 1_500_000
 
@@ -177,7 +177,8 @@ def search():
         result = cached_result("search-v2:" + platform + ":" + club_name.casefold(),
                                lambda: search_clubs(club_name, platform), ttl=60)
         # Legacy consumers retain their fields, but namesakes are never selected.
-        one = result["clubs"][0] if len(result["clubs"]) == 1 else None
+        exact = [c for c in result["clubs"] if c["name"].casefold() == club_name.casefold()]
+        one = exact[0] if len(exact) == 1 else result["clubs"][0] if len(result["clubs"]) == 1 else None
         return reply({**result, "found": bool(one), "clubId": one["id"] if one else None,
                       "club": one["name"] if one else club_name})
     except Exception as error:
