@@ -5,7 +5,7 @@ import hmac
 import time
 import threading
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request
@@ -20,6 +20,7 @@ MAX_RESPONSE_BYTES = 1_500_000
 
 cache = {}
 cache_lock = threading.Lock()
+inflight_cache = {}
 
 
 def reply(data, status=200):
@@ -59,6 +60,33 @@ def protect_bridge():
 
 
 def cached_result(key, callback, ttl=CACHE_SECONDS, stale_ttl=0):
+    if os.getenv("FC27_BRIDGE_COALESCE_REQUESTS") != "1":
+        return _load_cached_result(key, callback, ttl, stale_ttl)
+
+    # Calls with distinct freshness requirements never share a response.
+    flight_key = (key, ttl, stale_ttl)
+    with cache_lock:
+        flight = inflight_cache.get(flight_key)
+        owner = flight is None
+        if owner:
+            flight = inflight_cache[flight_key] = Future()
+
+    if not owner:
+        return flight.result(timeout=10)
+
+    try:
+        result = _load_cached_result(key, callback, ttl, stale_ttl)
+        flight.set_result(result)
+        return result
+    except BaseException as error:
+        flight.set_exception(error)
+        raise
+    finally:
+        with cache_lock:
+            del inflight_cache[flight_key]
+
+
+def _load_cached_result(key, callback, ttl, stale_ttl):
     now = time.time()
 
     with cache_lock:
